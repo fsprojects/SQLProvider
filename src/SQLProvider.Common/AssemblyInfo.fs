@@ -5,13 +5,13 @@ open System.Reflection
 [<assembly: AssemblyTitleAttribute("SQLProvider.Common")>]
 [<assembly: AssemblyProductAttribute("SQLProvider")>]
 [<assembly: AssemblyDescriptionAttribute("Type provider for SQL database access, common library")>]
-[<assembly: AssemblyVersionAttribute("1.5.35")>]
-[<assembly: AssemblyFileVersionAttribute("1.5.35")>]
+[<assembly: AssemblyVersionAttribute("1.5.36")>]
+[<assembly: AssemblyFileVersionAttribute("1.5.36")>]
 do ()
 
 module internal AssemblyVersionInformation =
     let [<Literal>] AssemblyTitle = "SQLProvider.Common"
     let [<Literal>] AssemblyProduct = "SQLProvider"
     let [<Literal>] AssemblyDescription = "Type provider for SQL database access, common library"
-    let [<Literal>] AssemblyVersion = "1.5.35"
-    let [<Literal>] AssemblyFileVersion = "1.5.35"
+    let [<Literal>] AssemblyVersion = "1.5.36"
+    let [<Literal>] AssemblyFileVersion = "1.5.36"

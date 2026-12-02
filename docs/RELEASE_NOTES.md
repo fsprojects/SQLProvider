@@ -1,3 +1,6 @@
+### 1.5.36 - 02.12.2026
+- TypeProvider SDK update (better design-time performance)
+
 ### 1.5.35 - 22.11.2026
 - A query's row reader is compiled once per shape and reused when the query runs again, with any captured values: a run no longer compiles and JITs a new delegate. Unchanged where the runtime interprets lambdas (IsDynamicCodeSupported false)
 - Values a query reads once (a captured variable's member, a sub-query's source, a method call on captured values) are read by reflection, and other one-off expressions are interpreted where the runtime can (not on .NET Framework), instead of compiled
