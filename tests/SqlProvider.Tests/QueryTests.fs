@@ -415,6 +415,205 @@ let ``groupJoin flattened without DefaultIfEmpty behaves as an inner join``() =
     Assert.AreEqual(6, res.Length)
     Assert.IsTrue(res |> Array.forall (fun (c,_) -> c = "ALFKI"))
 
+[<Test; SqlCheck.ExpectSql("LEFT OUTER JOIN|LEFT JOIN")>]
+let ``groupJoin flattened with DefaultIfEmpty is a left outer join``() =
+    // Issue #886: the same rows as leftOuterJoin, and a null entity for customers with no orders.
+    let dc = sql.GetDataContext()
+    let res =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId) into result
+            for order in result.DefaultIfEmpty() do
+            select (cust.CustomerId, order)
+        } |> Seq.toArray
+    Assert.AreEqual(826, res.Length)
+    CollectionAssert.AreEquivalent(
+        [|"FISSA"; "PARIS"; "WOLZA"|],
+        res |> Array.filter (fun (_,o) -> obj.ReferenceEquals(o, null)) |> Array.map fst)
+
+[<Test; SqlCheck.ExpectSql("LEFT OUTER JOIN|LEFT JOIN")>]
+let ``groupJoin flattened with AsQueryable and DefaultIfEmpty is a left outer join``() =
+    let dc = sql.GetDataContext()
+    let res =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId) into result
+            for order in result.AsQueryable().DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId)
+        } |> Seq.toArray
+    Assert.AreEqual(826, res.Length)
+
+[<Test; SqlCheck.ExpectSql("WHERE", "LEFT OUTER JOIN|LEFT JOIN")>]
+let ``groupJoin with DefaultIfEmpty and a where before the flattening``() =
+    let dc = sql.GetDataContext()
+    let res =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId) into result
+            where (cust.CustomerId = "FISSA" || cust.CustomerId = "ALFKI")
+            for order in result.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId)
+        } |> Seq.toArray
+    Assert.AreEqual(6, res |> Array.filter (fun (c,_) -> c = "ALFKI") |> Array.length)
+    Assert.AreEqual(1, res |> Array.filter (fun (c,_) -> c = "FISSA") |> Array.length)
+
+[<Test; SqlCheck.ExpectSql("LEFT OUTER JOIN|LEFT JOIN")>]
+let ``groupJoin with a composite key and DefaultIfEmpty``() =
+    let dc = sql.GetDataContext()
+    let viaGroupJoin =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on ((cust.CustomerId, cust.City) = (order.CustomerId, order.ShipCity)) into result
+            for order in result.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId)
+        } |> Seq.toArray
+    let viaLeftOuterJoin =
+        query {
+            for cust in dc.Main.Customers do
+            leftOuterJoin order in dc.Main.Orders on ((cust.CustomerId, cust.City) = (order.CustomerId, order.ShipCity)) into result
+            for order in result.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId)
+        } |> Seq.toArray
+    Assert.AreEqual(91, viaGroupJoin |> Array.distinctBy fst |> Array.length)
+    CollectionAssert.AreEquivalent(viaLeftOuterJoin, viaGroupJoin)
+
+[<Test; SqlCheck.ExpectSql("INNER JOIN", "LEFT OUTER JOIN|LEFT JOIN")>]
+let ``groupJoin with DefaultIfEmpty after an inner join``() =
+    // Only the join whose group has the DefaultIfEmpty is a left join.
+    let dc = sql.GetDataContext()
+    let viaJoin =
+        query {
+            for cust in dc.Main.Customers do
+            join order in dc.Main.Orders on (cust.CustomerId = order.CustomerId)
+            groupJoin emp in dc.Main.Employees on (order.EmployeeId = emp.EmployeeId) into emps
+            for emp in emps.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId, emp)
+        } |> Seq.toArray
+    let viaGroupJoin =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId) into ords
+            for order in ords do
+            groupJoin emp in dc.Main.Employees on (order.EmployeeId = emp.EmployeeId) into emps
+            for emp in emps.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId, emp)
+        } |> Seq.toArray
+    for res in [viaJoin; viaGroupJoin] do
+        Assert.AreEqual(823, res.Length)
+        Assert.AreEqual(72, res |> Array.filter (fun (_,_,e) -> obj.ReferenceEquals(e, null)) |> Array.length)
+
+[<Test; SqlCheck.ExpectSql("LEFT OUTER JOIN|LEFT JOIN")>]
+let ``groupJoin with DefaultIfEmpty chained over three tables``() =
+    let dc = sql.GetDataContext()
+    let res =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId) into ords
+            for order in ords.DefaultIfEmpty() do
+            groupJoin od in dc.Main.OrderDetails on (order.OrderId = od.OrderId) into dets
+            for od in dets.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId, od.ProductId)
+        } |> Seq.toArray
+    Assert.AreEqual(2142, res.Length)
+    Assert.AreEqual(1, res |> Array.filter (fun (c,_,_) -> c = "FISSA") |> Array.length)
+    Assert.AreEqual(12, res |> Array.filter (fun (c,_,_) -> c = "ALFKI") |> Array.length)
+
+[<Test; SqlCheck.ExpectSql("LEFT OUTER JOIN|LEFT JOIN")>]
+let ``a join after a flattened left join whose item has another name``() =
+    // The joined table is `a` in the join and `order` in the for: the next join's key is of the same table.
+    let dc = sql.GetDataContext()
+    let viaGroupJoin =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin a in dc.Main.Orders on (cust.CustomerId = a.CustomerId) into ords
+            for order in ords.DefaultIfEmpty() do
+            groupJoin b in dc.Main.OrderDetails on (order.OrderId = b.OrderId) into dets
+            for od in dets.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId, od.ProductId)
+        } |> Seq.toArray
+    let viaLeftOuterJoin =
+        query {
+            for cust in dc.Main.Customers do
+            leftOuterJoin a in dc.Main.Orders on (cust.CustomerId = a.CustomerId) into ords
+            for order in ords.DefaultIfEmpty() do
+            leftOuterJoin b in dc.Main.OrderDetails on (order.OrderId = b.OrderId) into dets
+            for od in dets.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId, od.ProductId)
+        } |> Seq.toArray
+    Assert.AreEqual(2142, viaGroupJoin.Length)
+    CollectionAssert.AreEquivalent(viaLeftOuterJoin, viaGroupJoin)
+
+[<Test; SqlCheck.ExpectSql("[cust].[City] = [s].[City]")>]
+let ``a join after a flattened group keyed on an earlier table``() =
+    // The key of the join after the flattening is a column of the first table, not of the group's table.
+    let dc = sql.GetDataContext()
+    let viaLeftOuterJoin =
+        query {
+            for cust in dc.Main.Customers do
+            leftOuterJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId) into ords
+            for order in ords.DefaultIfEmpty() do
+            leftOuterJoin s in dc.Main.Suppliers on (cust.City = s.City) into sups
+            for s in sups.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId, s.SupplierId)
+        } |> Seq.toArray
+    Assert.AreEqual(826, viaLeftOuterJoin.Length)
+    let viaGroupJoin =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId) into ords
+            for order in ords.DefaultIfEmpty() do
+            groupJoin s in dc.Main.Suppliers on (cust.City = s.City) into sups
+            for s in sups.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId, s.SupplierId)
+        } |> Seq.toArray
+    CollectionAssert.AreEquivalent(viaLeftOuterJoin, viaGroupJoin)
+    let inner =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId) into ords
+            for order in ords do
+            join s in dc.Main.Suppliers on (cust.City = s.City)
+            select (cust.CustomerId, order.OrderId, s.SupplierId)
+        } |> Seq.toArray
+    Assert.AreEqual(100, inner.Length)
+
+[<Test; SqlCheck.ExpectSql("LEFT OUTER JOIN|LEFT JOIN")>]
+let ``a composite key join after a flattened left join whose item has another name``() =
+    let dc = sql.GetDataContext()
+    let res =
+        query {
+            for cust in dc.Main.Customers do
+            leftOuterJoin a in dc.Main.Orders on (cust.CustomerId = a.CustomerId) into ords
+            for order in ords.DefaultIfEmpty() do
+            leftOuterJoin b in dc.Main.Orders on ((order.OrderId, order.CustomerId) = (b.OrderId, b.CustomerId)) into same
+            for again in same.DefaultIfEmpty() do
+            select (cust.CustomerId, order.OrderId, again.OrderId)
+        } |> Seq.toArray
+    Assert.AreEqual(826, res.Length)
+    Assert.IsTrue(res |> Array.forall (fun (_, o, o2) -> o = o2))
+
+[<Test; SqlCheck.NoSql>]
+let ``groupJoin on a filtered sub-query with DefaultIfEmpty fails loudly``() =
+    // The sub-query's filter would be in the outer WHERE and drop the unmatched customers.
+    let dc = sql.GetDataContext()
+    let noCities : string[] = [||]
+    let joinTo (orders: IQueryable<sql.dataContext.``main.OrdersEntity``>) =
+        let ex =
+            Assert.Catch(fun () ->
+                query {
+                    for cust in dc.Main.Customers do
+                    groupJoin order in orders on (cust.CustomerId = order.CustomerId) into result
+                    for order in result.DefaultIfEmpty() do
+                    select (cust.CustomerId, order.OrderId)
+                } |> Seq.toArray |> ignore)
+        StringAssert.Contains("filtered sub-query", ex.Message)
+    joinTo (query { for o in dc.Main.Orders do
+                    where (o.ShipCity = "Berlin")
+                    select o })
+    joinTo (query { for o in dc.Main.Orders do
+                    where (noCities.Contains o.ShipCity)
+                    select o })
+
 [<Test; SqlCheck.NoSql>]
 let ``groupJoin with a group aggregate fails loudly``() =
     let dc = sql.GetDataContext()
@@ -2463,6 +2662,19 @@ let ``leftOuterJoin with option types yields None for unmatched columns``() =
     let fissa = res |> Array.filter (fun (c,_) -> c = "FISSA")
     Assert.AreEqual(1, fissa.Length)
     Assert.AreEqual(None, snd fissa.[0])
+
+[<Test; SqlCheck.ExpectSql("WHERE", "LEFT OUTER JOIN|LEFT JOIN")>]
+let ``groupJoin with DefaultIfEmpty and option types``() =
+    let dc = sqlOption.GetDataContext()
+    let res =
+        query {
+            for cust in dc.Main.Customers do
+            groupJoin order in dc.Main.Orders on (cust.CustomerId = order.CustomerId.Value) into result
+            for order in result.DefaultIfEmpty() do
+            where order.CustomerId.IsNone
+            select (cust.CustomerId, order.OrderDate)
+        } |> Seq.toArray
+    CollectionAssert.AreEquivalent([|"FISSA", None; "PARIS", None; "WOLZA", None|], res)
 
 [<Test; SqlCheck.ExpectSql("WHERE", "LEFT OUTER JOIN|LEFT JOIN")>]
 let ``leftOuterJoin anti-join finds customers without orders``() =

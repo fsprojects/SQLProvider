@@ -997,6 +997,60 @@ module internal QueryImplementation =
                     | _ -> false
                 walk e
 
+             // The group of a join: a member of the join tuple, possibly as g.AsQueryable()
+             let rec (|JoinGroup|_|) (e:Expression) =
+                match e with
+                | PropertyGet(Some(ParamName _), p) when Type.(=)(p.PropertyType, typeof<System.Collections.Generic.IEnumerable<SqlEntity>>) -> Some p.Name
+                | MethodCall(None, (MethodWithName "AsQueryable"), [JoinGroup name]) -> Some name
+                | _ -> None
+
+             // A join's source that is a flattened group. A key on the key selector's own parameter is then
+             // a column of the group's table, whatever the item is named in the `for`.
+             let (|FlattenedGroup|_|) (e:Expression) =
+                match e with
+                | JoinGroup name
+                | MethodCall(None, (MethodWithName "DefaultIfEmpty"), [JoinGroup name]) -> Some name
+                | _ -> None
+
+             // `groupJoin ... into g` + `for x in g.DefaultIfEmpty()`: the DefaultIfEmpty is in the SelectMany
+             // that flattens the group, so the join is already in the tree as an inner join. Make it the
+             // left outer join a `leftOuterJoin ... into g` is from the start.
+             let flattenGroupAsLeftOuter (groupAlias:string) (exp:SqlExp) =
+                let rec tryFindJoin = function
+                    | SelectMany(_, dest, LinkQuery data, _) when dest = groupAlias -> Some data
+                    | BaseTable _ -> None
+                    | SelectMany(_,_,_,rest) | FilterClause(_,rest) | HavingClause(_,rest) | Projection(_,rest)
+                    | Distinct rest | ForUpdate rest | OrderBy(_,_,_,rest) | Union(_,_,rest)
+                    | Skip(_,rest) | Take(_,rest) | Count rest | AggregateOp(_,_,rest) -> tryFindJoin rest
+                let rec filtersGroup = function
+                    | And(xs, rest) | Or(xs, rest) ->
+                        (xs |> List.exists(fun (al,_,_,_) -> al = groupAlias)) || (rest |> Option.exists (List.exists filtersGroup))
+                    | _ -> false
+                let rec mark = function
+                    | SelectMany(from, dest, LinkQuery data, rest) when dest = groupAlias ->
+                        SelectMany(from, dest, LinkQuery { data with OuterJoin = true; IsNullableOuter = true }, rest)
+                    | FilterClause(c, _) when filtersGroup c ->
+                        // The group's columns can't be used before it is flattened, so this filter comes from the
+                        // join destination. In the outer WHERE it would drop the unmatched rows.
+                        failwith "A filtered sub-query is not supported as a left-join destination (groupJoin with DefaultIfEmpty)."
+                    | BaseTable b -> BaseTable b
+                    | SelectMany(from, dest, data, rest) -> SelectMany(from, dest, data, mark rest)
+                    | FilterClause(c, rest) -> FilterClause(c, mark rest)
+                    | HavingClause(c, rest) -> HavingClause(c, mark rest)
+                    | Projection(p, rest) -> Projection(p, mark rest)
+                    | Distinct rest -> Distinct(mark rest)
+                    | ForUpdate rest -> ForUpdate(mark rest)
+                    | OrderBy(al, col, asc, rest) -> OrderBy(al, col, asc, mark rest)
+                    | Union(u, render, rest) -> Union(u, render, mark rest)
+                    | Skip(n, rest) -> Skip(n, mark rest)
+                    | Take(n, rest) -> Take(n, mark rest)
+                    | Count rest -> Count(mark rest)
+                    | AggregateOp(al, col, rest) -> AggregateOp(al, col, mark rest)
+                match tryFindJoin exp with
+                | Some data when data.IsNullableOuter -> exp // leftOuterJoin
+                | Some _ -> mark exp
+                | None -> failwith "DefaultIfEmpty: the join of the group was not found, so it can't be a left outer join."
+
              // multiple SelectMany calls in sequence are represented in the same expression tree which must be parsed recursively (and joins too!)
              let rec processSelectManys (toAlias:string) (inExp:Expression) (outExp:SqlExp) (projectionParams : ParameterExpression list) (source:IWithSqlService) =
                 match inExp with
@@ -1053,9 +1107,8 @@ module internal QueryImplementation =
                         failwith "groupJoin: aggregating or querying the join group is not supported. Flatten the group with `for x in g do` (inner join semantics), use `leftOuterJoin ... into g` with `for x in g.DefaultIfEmpty()`, or use groupBy for aggregates."
                     let sourceAlias =
                         match createRelated with
-                        | PropertyGet(Some(ParamName _), p) when Type.(=)(p.PropertyType, typeof<System.Collections.Generic.IEnumerable<SqlEntity>>) ->
-                            // the join source is a groupJoin's flattened group: use the group's alias
-                            Utilities.resolveTuplePropertyName p.Name source.TupleIndex
+                        | FlattenedGroup groupName when sourceTi = "" || sourceTi = sourceAlias ->
+                            Utilities.resolveTuplePropertyName groupName source.TupleIndex
                         | _ -> if sourceTi <> "" then Utilities.resolveTuplePropertyName sourceTi source.TupleIndex else sourceAlias
                     if source.TupleIndex.Any(fun v -> v = sourceAlias) |> not then source.TupleIndex.Add sourceAlias
                     if source.TupleIndex.Any(fun v -> v = destAlias) |> not then source.TupleIndex.Add destAlias
@@ -1107,7 +1160,11 @@ module internal QueryImplementation =
                     let aliashandlesSource =
                         multisource |> List.map(
                             fun (sourceTi,sourceKey,_) ->
-                                let sourceAlias = if sourceTi <> "" then Utilities.resolveTuplePropertyName sourceTi source.TupleIndex else sourceAlias
+                                let sourceAlias =
+                                    match createRelated with
+                                    | FlattenedGroup groupName when sourceTi = "" || sourceTi = sourceAlias -> Utilities.resolveTuplePropertyName groupName source.TupleIndex
+                                    | _ when sourceTi <> "" -> Utilities.resolveTuplePropertyName sourceTi source.TupleIndex
+                                    | _ -> sourceAlias
                                 if source.TupleIndex.Any(fun v -> v = sourceAlias) |> not then source.TupleIndex.Add sourceAlias
                                 if source.TupleIndex.Any(fun v -> v = destAlias) |> not then source.TupleIndex.Add destAlias
                                 sourceAlias, sourceKey
@@ -1140,10 +1197,12 @@ module internal QueryImplementation =
                     let alias = Utilities.resolveTuplePropertyName p.Name source.TupleIndex
                     source.TupleIndex.Add alias
                     outExp
+                | MethodCall(None, (MethodWithName "DefaultIfEmpty"), [JoinGroup groupName as group]) ->
+                    // `for x in g.DefaultIfEmpty()`: the group's join is a LEFT OUTER JOIN, already so after a
+                    // `leftOuterJoin ... into g`. The flattening is the same group no-op as `for x in g`.
+                    let groupAlias = Utilities.resolveTuplePropertyName groupName source.TupleIndex
+                    processSelectManys toAlias group (flattenGroupAsLeftOuter groupAlias outExp) projectionParams source
                 | MethodCall(None, (MethodWithName "DefaultIfEmpty"), [innerExp]) ->
-                    // `for x in g.DefaultIfEmpty()` after a `leftOuterJoin ... into g`: the GroupJoin
-                    // has already been turned into a LEFT OUTER JOIN, so the DefaultIfEmpty is just the
-                    // left-join marker and the flattening is the same group no-op as `for x in g`.
                     processSelectManys toAlias innerExp outExp projectionParams source
                 | MethodCall(None, (MethodWithName "DefaultIfEmpty"), [_; _]) ->
                     failwith "DefaultIfEmpty with a custom default value is not supported in a leftOuterJoin query: the unmatched side is materialised as null (or None with UseOptionTypes). Use the parameterless DefaultIfEmpty()."

@@ -287,7 +287,7 @@ exactlyOneOrDefault      |X |                                                   
 exists                   |X |                                                       |
 find                     |X |                                                       |
 groupBy                  |x | Simple support (2) |
-groupJoin                |x | Only when flattened: `groupJoin .. into g` + `for x in g` (inner join), see below |
+groupJoin                |x | Only when flattened: `for x in g` (inner join) or `for x in g.DefaultIfEmpty()` (left join), see below |
 groupValBy	             |  |                                                       |
 head                     |X |                                                       |
 headOrDefault            |X |                                                       |
@@ -537,6 +537,7 @@ let customersWithoutOrders =
 Notes and limitations:
 
 * `groupJoin ... into g` followed by `for x in g do` is supported and behaves as an inner join.
+  Followed by `for x in g.DefaultIfEmpty() do` it is a left outer join, the same as `leftOuterJoin`.
   Aggregating the group itself (e.g. `select (c, g.Count())`) is not supported - use `groupBy`
   for aggregates.
 * A `groupBy` after a `leftOuterJoin` follows SQL semantics: <code>COUNT(&#42;)</code> counts the unmatched
