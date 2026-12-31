@@ -1,3 +1,7 @@
+### 1.5.37 - 30.12.2026
+- Fix: `groupJoin ... into g` + `for x in g.DefaultIfEmpty() do` is a LEFT OUTER JOIN, as `leftOuterJoin` is; it ran as an INNER JOIN and left out the rows without a match. On a filtered sub-query it fails with a clear message, as `leftOuterJoin` does #886
+- Fix: a join after a flattened group (`for x in g do`, `for x in g.DefaultIfEmpty() do`) takes its key from the right table; it failed when `x` had another name than the table had in the join, and after `groupJoin` when the key was a column of an earlier table
+
 ### 1.5.36 - 02.12.2026
 - TypeProvider SDK update (better design-time performance)
 
